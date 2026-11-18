@@ -1,0 +1,149 @@
+# =============================================================================
+#  Kong declarative configuration — ERP API Gateway (DB-less mode)
+#
+#  This file is a TEMPLATE. Placeholders are replaced from environment
+#  variables (.env) by kong/docker-entrypoint.sh when the container starts:
+#     ${VAR}        -> value of VAR (container fails to start if VAR is unset)
+#     ${LIST:VAR}   -> comma-separated VAR rendered as quoted YAML list items
+#
+#  Routing convention:
+#     /api/v1/<service>/...  ->  <SERVICE_URL>/...   (prefix is stripped)
+# =============================================================================
+_format_version: "3.0"
+_transform: true
+
+# -----------------------------------------------------------------------------
+#  Global plugins (apply to every request)
+# -----------------------------------------------------------------------------
+plugins:
+  # Attach / propagate a request id for distributed tracing across services.
+  - name: correlation-id
+    config:
+      header_name: X-Request-ID
+      generator: uuid#counter
+      echo_downstream: true
+
+  # CORS for the web front-ends.
+  - name: cors
+    config:
+      origins: [${LIST:CORS_ORIGINS}]
+      methods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+      headers:
+        - Accept
+        - Authorization
+        - Content-Type
+        - X-Requested-With
+        - X-Request-ID
+      exposed_headers:
+        - X-Request-ID
+        - X-RateLimit-Limit-Minute
+        - X-RateLimit-Remaining-Minute
+      credentials: true
+      max_age: 3600
+
+  # Global rate limit per client IP.
+  - name: rate-limiting
+    config:
+      minute: ${RATE_LIMIT_PER_MINUTE}
+      limit_by: ip
+      policy: local
+      fault_tolerant: true
+      hide_client_headers: false
+
+  # Reject very large payloads early.
+  - name: request-size-limiting
+    config:
+      allowed_payload_size: 20
+      size_unit: megabytes
+
+  # Metrics exposed on the status listener at :8100/metrics
+  - name: prometheus
+    config:
+      per_consumer: true
+      status_code_metrics: true
+      latency_metrics: true
+      bandwidth_metrics: true
+      upstream_health_metrics: true
+
+# -----------------------------------------------------------------------------
+#  Consumers & credentials
+#  The auth-service signs JWTs (HS256) with JWT_SECRET and sets the
+#  "iss" claim to JWT_ISSUER. Kong looks up the credential by "iss".
+# -----------------------------------------------------------------------------
+consumers:
+  - username: erp-auth-service
+    custom_id: erp-auth-service
+    tags: [erp, auth]
+    jwt_secrets:
+      - key: ${JWT_ISSUER}
+        secret: ${JWT_SECRET}
+        algorithm: HS256
+
+# -----------------------------------------------------------------------------
+#  Gateway-level routes (no upstream)
+# -----------------------------------------------------------------------------
+routes:
+  - name: gateway-health
+    paths: [/health]
+    methods: [GET]
+    strip_path: false
+    tags: [erp, gateway]
+    plugins:
+      - name: request-termination
+        config:
+          status_code: 200
+          content_type: application/json
+          body: '{"status":"UP","service":"erp-api-gateway"}'
+
+# -----------------------------------------------------------------------------
+#  Upstream microservices
+# -----------------------------------------------------------------------------
+services:
+  # ---------------------------------------------------------------- Auth (public)
+  - name: auth-service
+    url: ${AUTH_SERVICE_URL}
+    connect_timeout: 5000
+    read_timeout: 60000
+    write_timeout: 60000
+    retries: 2
+    tags: [erp, public]
+    routes:
+      - name: auth-route
+        paths: [/api/v1/auth]
+        strip_path: true
+        preserve_host: false
+        protocols: [http, https]
+    plugins:
+      # Stricter limit to slow down brute-force login attempts.
+      - name: rate-limiting
+        config:
+          minute: ${AUTH_RATE_LIMIT_PER_MINUTE}
+          limit_by: ip
+          policy: local
+          fault_tolerant: true
+
+  # ---------------------------------------------------------------- Organization
+  - name: organization-service
+    url: ${ORGANIZATION_SERVICE_URL}
+    connect_timeout: 5000
+    read_timeout: 60000
+    write_timeout: 60000
+    retries: 2
+    tags: [erp, protected]
+    routes:
+      - name: organization-route
+        paths: [/api/v1/organization]
+        strip_path: true
+    plugins:
+      - name: jwt
+        config:
+          key_claim_name: iss
+          claims_to_verify: [exp]
+          header_names: [authorization]
+          uri_param_names: []
+          cookie_names: []
+          secret_is_base64: false
+          run_on_preflight: false
+
+  # To add another service later, copy the Organization block above, change
+  # name / url variable / path, and add the *_SERVICE_URL to .env(.example).

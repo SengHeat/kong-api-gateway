@@ -1,0 +1,60 @@
+name: erp-api-gateway
+
+services:
+  kong:
+    image: ${KONG_IMAGE:-kong:3.9}
+    container_name: erp-kong
+    restart: unless-stopped
+    user: kong
+    # Render kong.yml from env vars, then start Kong normally.
+    entrypoint: ["/kong/docker-entrypoint.sh"]
+    command: ["kong", "docker-start"]
+    env_file:
+      - .env
+    environment:
+      KONG_LOG_LEVEL: ${KONG_LOG_LEVEL:-notice}
+    volumes:
+      - ./kong/kong.conf:/etc/kong/kong.conf:ro
+      - ./kong/kong.yml:/kong/declarative/kong.yml:ro
+      - ./kong/docker-entrypoint.sh:/kong/docker-entrypoint.sh:ro
+    ports:
+      # Public proxy
+      - "${KONG_PROXY_PORT:-8000}:8000"
+      - "${KONG_PROXY_SSL_PORT:-8443}:8443"
+      # Internal only (localhost)
+      - "127.0.0.1:${KONG_ADMIN_PORT:-8001}:8001"
+      - "127.0.0.1:${KONG_ADMIN_SSL_PORT:-8444}:8444"
+      - "127.0.0.1:${KONG_MANAGER_PORT:-8002}:8002"
+      - "127.0.0.1:${KONG_STATUS_PORT:-8100}:8100"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 15s
+    networks:
+      - erp-network
+
+  # Echo server for testing routes without real microservices.
+  # Start with: docker compose --profile mock up -d
+  mock-upstream:
+    image: mendhak/http-https-echo:latest
+    container_name: erp-mock-upstream
+    profiles: ["mock"]
+    environment:
+      HTTP_PORT: 8080
+    networks:
+      - erp-network
+
+networks:
+  # Shared network: other ERP microservice compose projects join it with
+  #   networks: { erp-network: { external: true } }
+  erp-network:
+    name: erp-network
+    driver: bridge
