@@ -25,7 +25,7 @@ The single entry point for all ERP microservices. It runs [Kong Gateway](https:/
 3. [How it works](#3-how-it-works)
 4. [Ports & endpoints](#4-ports--endpoints)
 5. [Routing table](#5-routing-table)
-6. [Authentication (JWT)](#6-authentication-jwt)
+6. [Authentication (Keycloak)](#6-authentication-keycloak)
 7. [Plugins](#7-plugins)
 8. [Connecting a microservice](#8-connecting-a-microservice)
 9. [Adding a new service](#9-adding-a-new-service)
@@ -49,14 +49,15 @@ api-gateway/
 │   ├── kong.yml              # Declarative config TEMPLATE: services, routes, plugins, consumers
 │   └── docker-entrypoint.sh  # Renders kong.yml with .env values, then starts Kong
 └── scripts/
-    └── generate-jwt.sh       # Creates a test JWT signed with JWT_SECRET
+    ├── fetch-keycloak-key.sh # Writes the Keycloak realm public key into .env
+    └── get-token.sh          # Gets a test access token from Keycloak
 ```
 
 | File | What it controls |
 |------|------------------|
 | `kong/kong.conf` | **How Kong runs**: DB-less mode, listen ports, logs, response headers, worker and buffer tuning. Mounted at `/etc/kong/kong.conf`. |
-| `kong/kong.yml` | **What Kong routes**: upstream services, URL paths, global and per-service plugins, JWT consumers. |
-| `.env` | **Environment-specific values**: upstream URLs, JWT secret, CORS origins, rate limits, ports. |
+| `kong/kong.yml` | **What Kong routes**: upstream services, URL paths, global and per-service plugins, Keycloak JWT consumer. |
+| `.env` | **Environment-specific values**: upstream URLs, Keycloak issuer + public key, CORS origins, rate limits, ports. |
 
 ---
 
@@ -77,6 +78,10 @@ cp .env.example .env
 # Point all upstreams at the mock echo server
 sed -i.bak -E 's#^([A-Z]+_SERVICE_URL)=.*#\1=http://mock-upstream:8080#' .env && rm .env.bak
 
+# Keycloak must be running: fetch the realm public key into .env
+# (use the URL reachable from your machine; set KEYCLOAK_ISSUER to match tokens)
+make keycloak-key KC=http://localhost:8080
+
 make up-mock          # = docker compose --profile mock up -d
 make health           # gateway health + Kong readiness
 ```
@@ -91,16 +96,16 @@ curl -i http://localhost:8000/api/v1/auth/login
 curl -i http://localhost:8000/api/v1/organization/branches
 
 # Protected route with a token     ->  200 (echo of the proxied request)
-TOKEN=$(./scripts/generate-jwt.sh alice)
+TOKEN=$(./scripts/get-token.sh alice 'alice-password')
 curl -i -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/v1/organization/branches
 ```
 
-The echo response shows what the upstream received: the path is `/products` because the prefix was stripped, plus headers such as `X-Request-ID`, `X-Consumer-Username`, and `X-Forwarded-*`.
+The echo response shows what the upstream received: the path is `/branches` because the prefix was stripped, plus headers such as `X-Request-ID`, `X-Consumer-Username`, and `X-Forwarded-*`.
 
 ### b) Run with real services
 
 1. Set the `*_SERVICE_URL` variables in `.env` to your real services (see [§8](#8-connecting-a-microservice)).
-2. Set a strong `JWT_SECRET`. It must be the same secret your **auth-service** uses to sign tokens.
+2. Set `KEYCLOAK_ISSUER`, `KEYCLOAK_REALM`, and the realm public key (`make keycloak-key`). See [§6](#6-authentication-keycloak).
 3. Start it:
 
 ```bash
@@ -191,53 +196,63 @@ Default upstream timeouts: connect 5 s, read 60 s, write 60 s, with 2 retries.
 
 ---
 
-## 6. Authentication (JWT)
+## 6. Authentication (Keycloak)
 
-Kong validates tokens **at the edge**, so protected services only receive requests that are already authenticated.
+**Keycloak** issues the tokens. The **auth-service** is a NestJS facade over Keycloak (login, refresh, logout, users, RBAC). Kong validates Keycloak access tokens **at the edge**, so protected services only receive requests that are already authenticated.
 
 ### Flow
 ```
-1. Client ── POST /api/v1/auth/login ──► Kong ──► auth-service      (public route)
-2. auth-service returns a JWT signed with HS256 + JWT_SECRET, "iss" = JWT_ISSUER
-3. Client ── GET /api/v1/organization/branches (Authorization: Bearer <jwt>) ──► Kong
-4. Kong: finds the credential whose key == token.iss, checks the signature and "exp"
+1. Client ── POST /api/v1/auth/login ──► Kong ──► auth-service ──► Keycloak   (public route)
+2. Keycloak issues an access token signed RS256 with the realm key,
+   "iss" = <keycloak-url>/realms/<realm>
+3. Client ── GET /api/v1/organization/branches (Authorization: Bearer <token>) ──► Kong
+4. Kong: finds the credential whose key == token.iss (KEYCLOAK_ISSUER),
+   verifies the RS256 signature with the realm public key and checks "exp"
 5. Valid   ─► forwarded to organization-service with X-Consumer-* headers
    Invalid ─► 401 {"message":"Unauthorized"} / {"message":"Invalid signature"}
 ```
 
-### What the auth-service must do
-The token must contain:
+Kong never calls Keycloak per request. It only needs the realm **public key**, so Keycloak being down doesn't break validation of tokens that were already issued.
 
-```json
-{
-  "iss": "erp-auth-service",   // must equal JWT_ISSUER
-  "sub": "<user id>",
-  "exp": 1735689600,           // required: Kong rejects expired tokens
-  "iat": 1735686000
-  // ...any custom claims (roles, tenant, etc.)
-}
+### Gateway settings (`.env`)
+
+| Variable | Example | Notes |
+|----------|---------|-------|
+| `KEYCLOAK_URL` | `http://keycloak:8080` | Keycloak base URL, used by the helper scripts |
+| `KEYCLOAK_REALM` | `erp` | Realm name |
+| `KEYCLOAK_ISSUER` | `http://localhost:8080/realms/erp` | Must equal the token `iss` **exactly** (scheme, host, port, realm) |
+| `KEYCLOAK_REALM_PUBLIC_KEY` | `MIIBIjANBgkqh...` | Realm RS256 public key, one-line base64 |
+| `KEYCLOAK_CLIENT_ID` / `KEYCLOAK_CLIENT_SECRET` | `erp-web` | Only used by `get-token.sh` |
+
+Get the public key automatically:
+```bash
+make keycloak-key KC=http://localhost:8080   # writes KEYCLOAK_REALM_PUBLIC_KEY into .env
+make restart
 ```
+or copy it by hand: Keycloak admin console → *Realm settings* → *Keys* → `RS256` → *Public key*.
 
-It must be signed with **HS256** and **exactly** the same `JWT_SECRET` value as in the gateway `.env`.
+> **Issuer gotcha:** Keycloak builds `iss` from the hostname the client used to reach it (unless `KC_HOSTNAME` is set). A token fetched via `http://localhost:8080` has a different `iss` than one fetched via `http://keycloak:8080`. Set `KC_HOSTNAME` in Keycloak so every token has the same issuer, and put that value in `KEYCLOAK_ISSUER`.
+
+> **Key rotation:** if you rotate or replace the realm RS256 key in Keycloak, run `make keycloak-key && make restart`. Otherwise new tokens fail with `Invalid signature`. (Kong OSS `jwt` doesn't read JWKS; automatic JWKS rotation needs the Enterprise `openid-connect` plugin.)
 
 ### What protected services receive
 Kong forwards the original `Authorization` header and adds:
 
 | Header | Value |
 |--------|-------|
-| `X-Consumer-Username` | `erp-auth-service` |
-| `X-Consumer-Custom-ID` | `erp-auth-service` |
+| `X-Consumer-Username` | `keycloak` |
+| `X-Consumer-Custom-ID` | `keycloak-<realm>` |
 | `X-Consumer-ID` | Kong consumer UUID |
 | `X-Request-ID` | Correlation ID (log it in every service) |
 
-Kong has already verified the signature, so a downstream service can **decode** the JWT payload (without verifying it again) to read `sub`, roles, and so on. This is only safe if the service is **not reachable except through Kong** (see [§12](#12-production-checklist)). Authorization decisions such as "can this user approve a purchase order?" still belong in each service.
+Kong has already verified the signature, so a downstream service can **decode** the token payload (without verifying it again) to read `sub`, `preferred_username`, `realm_access.roles`, `resource_access.<client>.roles`, and so on. This is only safe if the service is **not reachable except through Kong** (see [§12](#12-production-checklist)). Authorization decisions such as "can this user approve a purchase order?" still belong in each service.
 
 ### Test token
 ```bash
-./scripts/generate-jwt.sh                 # sub=test-user, valid 1h
-./scripts/generate-jwt.sh alice 600       # sub=alice, valid 10 min
-make token
+./scripts/get-token.sh alice 'alice-password'     # password grant against Keycloak
+make token U=alice P='alice-password'
 ```
+The client (`KEYCLOAK_CLIENT_ID`) needs **Direct access grants** enabled. The script uses the host part of `KEYCLOAK_ISSUER` so the token's `iss` matches.
 
 ### Token location
 Kong only accepts tokens from the `Authorization: Bearer <token>` header. Query-string (`?jwt=`) and cookie tokens are disabled on purpose so tokens don't end up in access logs.
@@ -388,8 +403,11 @@ services:
 | `KONG_ADMIN_PORT` / `KONG_ADMIN_SSL_PORT` | `8001` / `8444` | Admin API (localhost only) |
 | `KONG_MANAGER_PORT` | `8002` | Kong Manager UI (localhost only) |
 | `KONG_STATUS_PORT` | `8100` | Status + metrics (localhost only) |
-| `JWT_ISSUER` | `erp-auth-service` | Expected `iss` claim |
-| `JWT_SECRET` | (placeholder) | **HS256 secret, shared with auth-service. Change it.** |
+| `KEYCLOAK_URL` | `http://keycloak:8080` | Keycloak base URL (helper scripts) |
+| `KEYCLOAK_REALM` | `erp` | Keycloak realm |
+| `KEYCLOAK_ISSUER` | `http://localhost:8080/realms/erp` | Expected `iss` claim (must match exactly) |
+| `KEYCLOAK_REALM_PUBLIC_KEY` | (empty) | **Required.** Realm RS256 public key, `make keycloak-key` |
+| `KEYCLOAK_CLIENT_ID` / `KEYCLOAK_CLIENT_SECRET` | `erp-web` / (empty) | Used by `get-token.sh` only |
 | `CORS_ORIGINS` | `http://localhost:3000,http://localhost:5173` | Comma-separated allowed origins |
 | `RATE_LIMIT_PER_MINUTE` | `300` | Global limit per client IP |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `30` | Limit for `/api/v1/auth/*` |
@@ -422,7 +440,8 @@ Run `make help` to list every shortcut.
 
 ## 12. Production checklist
 
-- [ ] **Strong `JWT_SECRET`** (`openssl rand -base64 48`), kept in a secret manager and never committed.
+- [ ] **Fixed Keycloak hostname** (`KC_HOSTNAME`) so `iss` is stable, and `KEYCLOAK_ISSUER` set to it (https in production).
+- [ ] **Key rotation procedure**: after rotating the realm key, run `make keycloak-key` and restart Kong.
 - [ ] **Real TLS certificate** on 8443. Add a `certificates:` + `snis:` section to `kong.yml`, or terminate TLS at a load balancer in front of Kong.
 - [ ] **Exact `CORS_ORIGINS`** set to your production front-end domains only.
 - [ ] **Upstreams not publicly reachable.** Services should only `expose` ports on `erp-network`, never publish them. Otherwise clients can bypass JWT checks.
@@ -431,7 +450,6 @@ Run `make help` to list every shortcut.
 - [ ] **Multiple Kong replicas.** Use `policy: redis` for `rate-limiting` (with `redis.host` etc.) so limits are shared.
 - [ ] **Pin the image** to an exact version (e.g. `kong:3.9.1`) instead of a floating tag.
 - [ ] **Monitoring.** Scrape `/metrics` and alert on 5xx rate and upstream health.
-- [ ] Consider **RS256** JWTs (`algorithm: RS256` + `rsa_public_key`) so the gateway only holds the public key.
 
 ---
 
@@ -441,8 +459,9 @@ Run `make help` to list every shortcut.
 |---------|--------------------|
 | Container exits with `missing environment variable: X` | Add `X` to `.env` (compare with `.env.example`). |
 | `make validate` reports a schema error | Typo in `kong/kong.yml`. The message names the entity and field. |
-| `401 Unauthorized` / `No credentials found for given 'iss'` | The token's `iss` doesn't equal `JWT_ISSUER`, or the `Authorization: Bearer` header is missing. |
-| `401 Invalid signature` | The auth-service and gateway `JWT_SECRET` values differ. |
+| Container exits with `KEYCLOAK_REALM_PUBLIC_KEY is not valid base64` / missing | Run `make keycloak-key` (or paste the realm RS256 public key into `.env`). |
+| `401 Unauthorized` / `No credentials found for given 'iss'` | The token's `iss` doesn't equal `KEYCLOAK_ISSUER` (often `localhost` vs. Docker hostname), or the `Authorization: Bearer` header is missing. Decode the token and compare. |
+| `401 Invalid signature` | `KEYCLOAK_REALM_PUBLIC_KEY` is from another realm or an old (rotated) key. Re-run `make keycloak-key` and restart. |
 | `401 token expired` | The `exp` claim is in the past. Get a new token. |
 | `502 Bad Gateway` / `name resolution failed` | Kong can't reach the upstream. Check that the service is on `erp-network`, or use `host.docker.internal`, and confirm the port. |
 | `503 failure to get a peer from the ring-balancer` | All upstream targets are unhealthy (when using `upstreams`). |

@@ -1,4 +1,4 @@
-.PHONY: help init up up-mock down restart logs ps validate token health
+.PHONY: help init up up-mock down restart logs ps validate keycloak-key token health
 
 help:      ## Show available commands
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -27,8 +27,11 @@ ps:        ## Show container status
 validate: init ## Validate the rendered declarative config
 	docker compose run --rm --no-deps kong validate
 
-token:     ## Generate a test JWT
-	@./scripts/generate-jwt.sh
+keycloak-key: ## Fetch Keycloak realm public key into .env (KC=http://localhost:8080)
+	@./scripts/fetch-keycloak-key.sh $(KC)
+
+token:     ## Get a Keycloak access token (U=user P=password)
+	@./scripts/get-token.sh "$(U)" "$(P)"
 
 health:    ## Check gateway health endpoints
 	curl -fsS http://localhost:8000/health && echo

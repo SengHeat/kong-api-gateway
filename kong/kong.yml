@@ -66,18 +66,21 @@ plugins:
       upstream_health_metrics: true
 
 # -----------------------------------------------------------------------------
-#  Consumers & credentials
-#  The auth-service signs JWTs (HS256) with JWT_SECRET and sets the
-#  "iss" claim to JWT_ISSUER. Kong looks up the credential by "iss".
+#  Consumers & credentials — Keycloak
+#  Keycloak signs access tokens with the realm RSA key (RS256) and sets
+#  "iss" = <KEYCLOAK_URL>/realms/<realm>. Kong finds this credential by "iss"
+#  and verifies the signature with the realm public key.
+#  Get the key with: make keycloak-key   (or Keycloak admin console ->
+#  Realm settings -> Keys -> RS256 -> Public key)
 # -----------------------------------------------------------------------------
 consumers:
-  - username: erp-auth-service
-    custom_id: erp-auth-service
-    tags: [erp, auth]
+  - username: keycloak
+    custom_id: keycloak-${KEYCLOAK_REALM}
+    tags: [erp, auth, keycloak]
     jwt_secrets:
-      - key: ${JWT_ISSUER}
-        secret: ${JWT_SECRET}
-        algorithm: HS256
+      - key: ${KEYCLOAK_ISSUER}
+        algorithm: RS256
+        rsa_public_key: ${PEM:KEYCLOAK_REALM_PUBLIC_KEY}
 
 # -----------------------------------------------------------------------------
 #  Gateway-level routes (no upstream)
@@ -100,6 +103,7 @@ routes:
 # -----------------------------------------------------------------------------
 services:
   # ---------------------------------------------------------------- Auth (public)
+  # NestJS facade over Keycloak (login, refresh, logout, users, RBAC).
   - name: auth-service
     url: ${AUTH_SERVICE_URL}
     connect_timeout: 5000
