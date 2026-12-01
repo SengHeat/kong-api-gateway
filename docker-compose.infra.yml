@@ -1,0 +1,100 @@
+# Shared local development infrastructure of the ERP (used by all services — run it once, here).
+#   make infra-up          → MongoDB, RabbitMQ, Redis, MinIO   (= docker compose -f docker-compose.infra.yml up -d)
+#   make infra-down        → stop them (data volumes are kept)
+#
+# Only what the services use: MESSAGE_BROKER=rabbitmq (no Kafka) and the dev-server Keycloak (no local Keycloak).
+#
+# No service runs here — each service (and Kong, docker-compose.yml) has its own compose file.
+# Everything joins the external "erp-network" (created by `make init`), so Kong and the services'
+# containers can reach mongo / rabbitmq / redis / minio by name.
+name: erp-infra
+
+services:
+  # MongoDB — single-node replica set (transactions need a replica set). One database per service.
+  mongo:
+    image: mongo:7
+    container_name: erp-mongo
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    restart: unless-stopped
+    ports:
+      - "${MONGO_PORT:-27017}:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      # Initiates the replica set on first start; later runs just report status.
+      test: ["CMD", "mongosh", "--quiet", "--eval", "try { rs.status().ok } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }).ok }"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 10s
+    networks: [erp-network]
+
+  # RabbitMQ — management UI at http://localhost:15672 (erp / erp). Topic exchange "erp.events" is declared by publishers.
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    container_name: erp-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: erp
+      RABBITMQ_DEFAULT_PASS: erp
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    networks: [erp-network]
+
+  # Redis — the principal directory of @erp/auth-client: auth-service writes every user's permissions here, every
+  # service reads them (no internal API). It is a source, not a cache: persistent (AOF) and never evicts keys
+  # (noeviction — a full Redis refuses writes instead of silently dropping users). Started by make infra-up.
+  # Host port 6380 (6379 is often taken by other projects); containers use redis:6379.
+  redis:
+    image: redis:7-alpine
+    container_name: erp-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "${REDIS_PORT:-6380}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [erp-network]
+
+  # MinIO — file storage of document-service (presigned uploads / downloads). Host ports 9002 (API) / 9003 (web console,
+  # login erp / erp-minio-secret — local only); 9000/9001 are often taken. Containers use minio:9000.
+  # document-service creates its bucket at startup.
+  minio:
+    # Chainguard's build of MinIO (MinIO no longer publishes community images on Docker Hub).
+    image: cgr.dev/chainguard/minio:latest
+    container_name: erp-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: erp
+      MINIO_ROOT_PASSWORD: erp-minio-secret
+    ports:
+      - "${MINIO_API_PORT:-9002}:9000"
+      - "${MINIO_CONSOLE_PORT:-9003}:9001"
+    volumes:
+      - minio_data:/data
+    # Minimal image (no shell / mc): health = GET http://localhost:9002/minio/health/live from the host.
+    networks: [erp-network]
+
+volumes:
+  mongo_data:
+  redis_data:
+  minio_data:
+  rabbitmq_data:
+
+networks:
+  erp-network:
+    external: true

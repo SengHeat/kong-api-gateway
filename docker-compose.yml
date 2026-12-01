@@ -17,6 +17,7 @@ services:
       - ./kong/kong.conf:/etc/kong/kong.conf:ro
       - ./kong/kong.yml:/kong/declarative/kong.yml:ro
       - ./kong/docker-entrypoint.sh:/kong/docker-entrypoint.sh:ro
+      - ./kong/plugins:/opt/kong-plugins:ro
     ports:
       # Public proxy
       - "${KONG_PROXY_PORT:-8000}:8000"
@@ -53,8 +54,9 @@ services:
       - erp-network
 
 networks:
-  # Shared network: other ERP microservice compose projects join it with
-  #   networks: { erp-network: { external: true } }
+  # Shared network for Kong, the services and the infrastructure (MongoDB, RabbitMQ…).
+  # External so no compose project "owns" it — `make init` creates it if missing:
+  #   docker network create erp-network
   erp-network:
     name: erp-network
-    driver: bridge
+    external: true

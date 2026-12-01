@@ -16,6 +16,16 @@ _transform: true
 #  Global plugins (apply to every request)
 # -----------------------------------------------------------------------------
 plugins:
+  # Kong's own errors (401 jwt, 429, 404 no route, 502…) → the services' error envelope.
+  - name: error-envelope
+
+  # Who is calling, for the services (@erp/auth-client v2): strips client-sent x-gateway-key / x-user-sub /
+  # x-session-id / x-client-id, adds x-gateway-key everywhere and, where jwt verified the token, the caller's
+  # sub / sid / azp. Runs after jwt. Services refuse requests without the key (401 GATEWAY_REQUIRED).
+  - name: gateway-identity
+    config:
+      shared_key: "${GATEWAY_SHARED_KEY}"
+
   # Attach / propagate a request id for distributed tracing across services.
   - name: correlation-id
     config:
@@ -102,29 +112,58 @@ routes:
 #  Upstream microservices
 # -----------------------------------------------------------------------------
 services:
-  # ---------------------------------------------------------------- Auth (public)
-  # NestJS facade over Keycloak (login, refresh, logout, users, RBAC).
+  # ---------------------------------------------------------------- Auth / identity
+  # hr-auth-service (api-erp-hr-auth-service): login, users, roles, permissions,
+  # sessions & devices. It serves the full /api/v1/... paths → strip_path: false.
+  # Kong verifies the token; the service additionally checks the user's status
+  # and permissions in identity_db on every request.
   - name: auth-service
     url: ${AUTH_SERVICE_URL}
     connect_timeout: 5000
     read_timeout: 60000
     write_timeout: 60000
     retries: 2
-    tags: [erp, public]
+    tags: [erp, identity]
     routes:
+      # Public: login / refresh / logout for the admin portal and the mobile app
+      # (…/auth/me needs the caller → identity-route below; the longer path wins).
       - name: auth-route
-        paths: [/api/v1/auth]
-        strip_path: true
+        paths: [/api/v1/admin/auth, /api/v1/app/auth]
+        strip_path: false
         preserve_host: false
         protocols: [http, https]
-    plugins:
-      # Stricter limit to slow down brute-force login attempts.
-      - name: rate-limiting
-        config:
-          minute: ${AUTH_RATE_LIMIT_PER_MINUTE}
-          limit_by: ip
-          policy: local
-          fault_tolerant: true
+        plugins:
+          # Stricter limit to slow down brute-force login attempts.
+          - name: rate-limiting
+            config:
+              minute: ${AUTH_RATE_LIMIT_PER_MINUTE}
+              limit_by: ip
+              policy: local
+              fault_tolerant: true
+      # Protected: identity administration (admin portal) + self-service sessions/devices (both).
+      # Listed explicitly — /api/v1/admin and /api/v1/app are shared by every service.
+      - name: identity-route
+        paths:
+          - /api/v1/admin/users
+          - /api/v1/admin/roles
+          - /api/v1/admin/permissions
+          - /api/v1/admin/me
+          - /api/v1/app/me
+          - /api/v1/admin/auth/me
+          - /api/v1/app/auth/me
+        strip_path: false
+        preserve_host: false
+        protocols: [http, https]
+        plugins:
+          - name: jwt
+            config:
+              key_claim_name: iss
+              claims_to_verify: [exp]
+              header_names: [authorization]
+              uri_param_names: []
+              cookie_names: []
+              secret_is_base64: false
+              run_on_preflight: false
 
   # ---------------------------------------------------------------- Organization
   - name: organization-service
@@ -135,9 +174,13 @@ services:
     retries: 2
     tags: [erp, protected]
     routes:
+      # Exact prefixes (strip_path false: the service serves the full /api/v1/... path).
       - name: organization-route
-        paths: [/api/v1/organization]
-        strip_path: true
+        paths:
+          - /api/v1/admin/companies
+        strip_path: false
+        preserve_host: false
+        protocols: [http, https]
     plugins:
       - name: jwt
         config:
@@ -149,5 +192,279 @@ services:
           secret_is_base64: false
           run_on_preflight: false
 
-  # To add another service later, copy the Organization block above, change
+  # ---------------------------------------------------------------- Audit log
+  # Read-only API of the audit trail and the login history; the data comes from events, never through Kong.
+  - name: audit-log-service
+    url: ${AUDIT_LOG_SERVICE_URL}
+    connect_timeout: 5000
+    # CSV exports can take a while.
+    read_timeout: 120000
+    write_timeout: 60000
+    retries: 2
+    tags: [erp, protected]
+    routes:
+      - name: audit-log-route
+        paths:
+          - /api/v1/admin/audit-logs
+          - /api/v1/admin/login-history
+        strip_path: false
+        preserve_host: false
+        protocols: [http, https]
+    plugins:
+      - name: jwt
+        config:
+          key_claim_name: iss
+          claims_to_verify: [exp]
+          header_names: [authorization]
+          uri_param_names: []
+          cookie_names: []
+          secret_is_base64: false
+          run_on_preflight: false
+
+  # ---------------------------------------------------------------- Documents
+  # Metadata + presigned URLs only: the file bytes go straight between the client and MinIO, never through Kong.
+  - name: document-service
+    url: ${DOCUMENT_SERVICE_URL}
+    connect_timeout: 5000
+    read_timeout: 60000
+    write_timeout: 60000
+    retries: 2
+    tags: [erp, protected]
+    routes:
+      # /api/v1/admin/companies/{companyId}/documents… lives under organization-route's /api/v1/admin/companies
+      # prefix: a regex route with a priority wins over that prefix.
+      - name: document-admin-route
+        paths: ["~/api/v1/admin/companies/[0-9a-fA-F]{24}/documents"]
+        regex_priority: 10
+        strip_path: false
+        preserve_host: false
+        protocols: [http, https]
+      - name: document-app-route
+        paths:
+          - /api/v1/app/documents
+        strip_path: false
+        preserve_host: false
+        protocols: [http, https]
+    plugins:
+      - name: jwt
+        config:
+          key_claim_name: iss
+          claims_to_verify: [exp]
+          header_names: [authorization]
+          uri_param_names: []
+          cookie_names: []
+          secret_is_base64: false
+          run_on_preflight: false
+
+  # ---------------------------------------------------------------- Attendance
+  # Shifts & rosters, check-in / check-out, corrections, disputes, daily close, leave, approval workflow,
+  # monthly summary & payroll export.
+  - name: attendance-service
+    url: ${ATTENDANCE_SERVICE_URL}
+    connect_timeout: 5000
+    read_timeout: 60000
+    write_timeout: 60000
+    retries: 2
+    tags: [erp, protected]
+    routes:
+      # /api/v1/admin/companies/{companyId}/<attendance resource>… lives under organization-route's /api/v1/admin/companies
+      # prefix: a regex route with a priority wins over that prefix. (/|$) keeps e.g. …/shiftsX on organization.
+      #   shift & roster · time capture & daily close · leave · approval workflow · monthly summary
+      - name: attendance-admin-route
+        paths:
+          - "~/api/v1/admin/companies/[0-9a-fA-F]{24}/(shifts|work-schedules|rosters|shift-assignments)(/|$)"
+          - "~/api/v1/admin/companies/[0-9a-fA-F]{24}/(attendance|attendance-days|time-logs|corrections|disputes)(/|$)"
+          - "~/api/v1/admin/companies/[0-9a-fA-F]{24}/(leave-types|leave-balances|leaves)(/|$)"
+          - "~/api/v1/admin/companies/[0-9a-fA-F]{24}/(workflow-definitions|workflow-instances|approvals|delegations)(/|$)"
+          - "~/api/v1/admin/companies/[0-9a-fA-F]{24}/(monthly-summaries)(/|$)"
+        regex_priority: 10
+        strip_path: false
+        preserve_host: false
+        protocols: [http, https]
+      - name: attendance-app-route
+        paths:
+          - /api/v1/app/schedule
+          - /api/v1/app/attendance
+          - /api/v1/app/leave-types
+          - /api/v1/app/leave-balances
+          - /api/v1/app/leaves
+          - /api/v1/app/approvals
+          - /api/v1/app/requests
+          - /api/v1/app/delegations
+        strip_path: false
+        preserve_host: false
+        protocols: [http, https]
+    plugins:
+      - name: jwt
+        config:
+          key_claim_name: iss
+          claims_to_verify: [exp]
+          header_names: [authorization]
+          uri_param_names: []
+          cookie_names: []
+          secret_is_base64: false
+          run_on_preflight: false
+
+  # ---------------------------------------------------------------- Notifications
+  # Inbox (read / read-all), preferences (channels, language), company templates and notification log.
+  # Sending is not an API: notification-service consumes the platform events.
+  - name: notification-service
+    url: ${NOTIFICATION_SERVICE_URL}
+    connect_timeout: 5000
+    read_timeout: 60000
+    write_timeout: 60000
+    retries: 2
+    tags: [erp, protected]
+    routes:
+      # The caller's own inbox and preferences. …/me/notification-preferences is longer than identity-route's
+      # /api/v1/{admin,app}/me prefix, so it wins.
+      - name: notification-route
+        paths:
+          - /api/v1/app/notifications
+          - /api/v1/admin/notifications
+          - /api/v1/app/me/notification-preferences
+          - /api/v1/admin/me/notification-preferences
+        strip_path: false
+        preserve_host: false
+        protocols: [http, https]
+      # /api/v1/admin/companies/{companyId}/… lives under organization-route's prefix: a regex route with a priority wins.
+      - name: notification-admin-route
+        paths: ["~/api/v1/admin/companies/[0-9a-fA-F]{24}/(notification-templates|notifications)(/|$)"]
+        regex_priority: 10
+        strip_path: false
+        preserve_host: false
+        protocols: [http, https]
+    plugins:
+      - name: jwt
+        config:
+          key_claim_name: iss
+          claims_to_verify: [exp]
+          header_names: [authorization]
+          uri_param_names: []
+          cookie_names: []
+          secret_is_base64: false
+          run_on_preflight: false
+
+  # ---------------------------------------------------------------- API docs (Swagger UI)
+  # Development only: each service's Swagger at /api/docs (SWAGGER_ENABLED=true).
+  #   http://<gateway>:8000/docs/auth/docs          → auth-service         /api/docs
+  #   http://<gateway>:8000/docs/organization/docs  → organization-service /api/docs
+  #   http://<gateway>:8000/docs/audit/docs         → audit-log-service    /api/docs
+  #   http://<gateway>:8000/docs/document/docs      → document-service     /api/docs
+  #   http://<gateway>:8000/docs/attendance/docs    → attendance-service   /api/docs
+  #   http://<gateway>:8000/docs/notification/docs  → notification-service /api/docs
+  # The service url is <service>/api/docs and strip_path removes /docs/<name>/docs, so the page's
+  # relative assets (./docs/swagger-ui.css …) and …/docs-json resolve. Everything forwarded stays
+  # under /api/docs*, so /api/v1/... (in particular /api/v1/internal) can't be reached. No JWT.
+  # …/docs-json (OpenAPI spec, e.g. to import into Postman) needs its own service: a prefix route
+  # can't turn /api/docs into /api/docs-json. Remove these docs services in production.
+  - name: auth-docs
+    url: ${AUTH_SERVICE_URL}/api/docs
+    tags: [erp, docs]
+    routes:
+      - name: auth-docs-route
+        paths: [/docs/auth/docs]
+        strip_path: true
+        protocols: [http, https]
+
+  - name: auth-docs-json
+    url: ${AUTH_SERVICE_URL}/api/docs-json
+    tags: [erp, docs]
+    routes:
+      - name: auth-docs-json-route
+        paths: [/docs/auth/docs-json]
+        strip_path: true
+        protocols: [http, https]
+
+  - name: organization-docs
+    url: ${ORGANIZATION_SERVICE_URL}/api/docs
+    tags: [erp, docs]
+    routes:
+      - name: organization-docs-route
+        paths: [/docs/organization/docs]
+        strip_path: true
+        protocols: [http, https]
+
+  - name: organization-docs-json
+    url: ${ORGANIZATION_SERVICE_URL}/api/docs-json
+    tags: [erp, docs]
+    routes:
+      - name: organization-docs-json-route
+        paths: [/docs/organization/docs-json]
+        strip_path: true
+        protocols: [http, https]
+
+  - name: audit-docs
+    url: ${AUDIT_LOG_SERVICE_URL}/api/docs
+    tags: [erp, docs]
+    routes:
+      - name: audit-docs-route
+        paths: [/docs/audit/docs]
+        strip_path: true
+        protocols: [http, https]
+
+  - name: audit-docs-json
+    url: ${AUDIT_LOG_SERVICE_URL}/api/docs-json
+    tags: [erp, docs]
+    routes:
+      - name: audit-docs-json-route
+        paths: [/docs/audit/docs-json]
+        strip_path: true
+        protocols: [http, https]
+
+  - name: document-docs
+    url: ${DOCUMENT_SERVICE_URL}/api/docs
+    tags: [erp, docs]
+    routes:
+      - name: document-docs-route
+        paths: [/docs/document/docs]
+        strip_path: true
+        protocols: [http, https]
+
+  - name: document-docs-json
+    url: ${DOCUMENT_SERVICE_URL}/api/docs-json
+    tags: [erp, docs]
+    routes:
+      - name: document-docs-json-route
+        paths: [/docs/document/docs-json]
+        strip_path: true
+        protocols: [http, https]
+
+  - name: attendance-docs
+    url: ${ATTENDANCE_SERVICE_URL}/api/docs
+    tags: [erp, docs]
+    routes:
+      - name: attendance-docs-route
+        paths: [/docs/attendance/docs]
+        strip_path: true
+        protocols: [http, https]
+
+  - name: attendance-docs-json
+    url: ${ATTENDANCE_SERVICE_URL}/api/docs-json
+    tags: [erp, docs]
+    routes:
+      - name: attendance-docs-json-route
+        paths: [/docs/attendance/docs-json]
+        strip_path: true
+        protocols: [http, https]
+
+  - name: notification-docs
+    url: ${NOTIFICATION_SERVICE_URL}/api/docs
+    tags: [erp, docs]
+    routes:
+      - name: notification-docs-route
+        paths: [/docs/notification/docs]
+        strip_path: true
+        protocols: [http, https]
+
+  - name: notification-docs-json
+    url: ${NOTIFICATION_SERVICE_URL}/api/docs-json
+    tags: [erp, docs]
+    routes:
+      - name: notification-docs-json-route
+        paths: [/docs/notification/docs-json]
+        strip_path: true
+        protocols: [http, https]
+
+  # To add another service laterOrganization, copy the  block above, change
   # name / url variable / path, and add the *_SERVICE_URL to .env(.example).

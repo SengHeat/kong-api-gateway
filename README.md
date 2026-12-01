@@ -5,8 +5,8 @@ The single entry point for all ERP microservices. It runs [Kong Gateway](https:/
 ```
                          ┌──────────────────────── erp-network (Docker) ─────────────────────────┐
                          │                                                                        │
- Web / Mobile clients    │   ┌──────────────────┐        /api/v1/auth          ─► auth-service         │
- ───────────────────────►│   │   Kong Gateway   │───────►/api/v1/organization  ─► organization-service │
+ Web / Mobile clients    │   ┌──────────────────┐        /api/v1/{admin,app}/… ─► auth-service         │
+ ───────────────────────►│   │   Kong Gateway   │───────►/api/v1/{admin,app}/… ─► organization-service │
    :8000 (HTTP)          │   │                  │                                                  │
    :8443 (HTTPS)         │   │ CORS · JWT ·     │        (more services added later)               │
                          │   │ Rate limit ·     │                                                  │
@@ -41,13 +41,17 @@ The single entry point for all ERP microservices. It runs [Kong Gateway](https:/
 ```
 api-gateway/
 ├── docker-compose.yml        # Kong container (+ optional mock upstream)
+├── docker-compose.infra.yml  # Shared local infrastructure of all services: MongoDB, RabbitMQ, Redis, MinIO
 ├── .env.example              # Template for environment variables
 ├── .env                      # Your local values (git-ignored)
 ├── Makefile                  # Shortcuts: make up / logs / validate / token ...
 ├── kong/
 │   ├── kong.conf             # Kong runtime settings (listeners, logging, perf)
 │   ├── kong.yml              # Declarative config TEMPLATE: services, routes, plugins, consumers
-│   └── docker-entrypoint.sh  # Renders kong.yml with .env values, then starts Kong
+│   ├── docker-entrypoint.sh  # Renders kong.yml with .env values, then starts Kong
+│   └── plugins/kong/plugins/
+│       ├── error-envelope/    # Custom plugin: Kong errors → services' error envelope
+│       └── gateway-identity/  # Custom plugin: x-gateway-key + verified caller headers for the services
 └── scripts/
     ├── fetch-keycloak-key.sh # Writes the Keycloak realm public key into .env
     └── get-token.sh          # Gets a test access token from Keycloak
@@ -89,20 +93,28 @@ make health           # gateway health + Kong readiness
 Then try it:
 
 ```bash
-# Public route (no token needed)
-curl -i http://localhost:8000/api/v1/auth/login
+# Public route (no token needed): admin portal login (WEB/DESKTOP devices; mobile uses /api/v1/app/auth/login)
+curl -i http://localhost:8000/api/v1/admin/auth/login -H 'content-type: application/json' \
+  -d '{"username":"<user>","password":"<password>","device":{"deviceId":"dev-laptop-0001","platform":"WEB"}}'
 
 # Protected route without a token  ->  401 Unauthorized
-curl -i http://localhost:8000/api/v1/organization/branches
+curl -i http://localhost:8000/api/v1/app/branches
 
 # Protected route with a token     ->  200 (echo of the proxied request)
 TOKEN=$(./scripts/get-token.sh alice 'alice-password')
-curl -i -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/v1/organization/branches
+curl -i -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/v1/app/branches
 ```
 
-The echo response shows what the upstream received: the path is `/branches` because the prefix was stripped, plus headers such as `X-Request-ID`, `X-Consumer-Username`, and `X-Forwarded-*`.
+The echo response shows what the upstream received: the full path `/api/v1/app/branches` (`strip_path: false`), plus headers such as `X-Request-ID`, `X-Consumer-Username`, and `X-Forwarded-*`.
 
 ### b) Run with real services
+
+0. Start the shared infrastructure once (all services use it; data is kept in the `erp-infra_*` volumes):
+
+```bash
+make infra-up        # MongoDB rs0 :27018, RabbitMQ :5672 / UI :15672, Redis :6380, MinIO :9002 / console :9003
+make infra-ps        # status · make infra-down to stop
+```
 
 1. Set the `*_SERVICE_URL` variables in `.env` to your real services (see [§8](#8-connecting-a-microservice)).
 2. Set `KEYCLOAK_ISSUER`, `KEYCLOAK_REALM`, and the realm public key (`make keycloak-key`). See [§6](#6-authentication-keycloak).
@@ -128,7 +140,7 @@ Kong loads **all** configuration from one YAML file at start-up and keeps it in 
 
 | Placeholder | Rendered as | Example |
 |-------------|-------------|---------|
-| `${VAR}` | Value of `VAR` | `${AUTH_SERVICE_URL}` → `http://auth-service:8000` |
+| `${VAR}` | Value of `VAR` | `${AUTH_SERVICE_URL}` → `http://auth-service:3000` |
 | `${LIST:VAR}` | Comma-separated values as quoted YAML items | `CORS_ORIGINS=a,b` → `"a", "b"` |
 
 When the container starts, `kong/docker-entrypoint.sh`:
@@ -180,17 +192,52 @@ Useful endpoints:
 
 ## 5. Routing table
 
-Every service uses `strip_path: true`, so the `/api/v1/<name>` prefix is removed before the request reaches the upstream.
+Every ERP service serves the full `/api/v1/...` paths itself, so all routes use `strip_path: false` and list the service's exact path prefixes.
 
 | Public path | Upstream (env var) | Auth | Rate limit |
 |-------------|--------------------|------|------------|
 | `/health` | (answered by Kong) | none | global |
-| `/api/v1/auth/*` | `AUTH_SERVICE_URL` | **public** | `AUTH_RATE_LIMIT_PER_MINUTE` (default 30/min) |
-| `/api/v1/organization/*` | `ORGANIZATION_SERVICE_URL` | JWT | global |
+| `/api/v1/admin/auth/*`, `/api/v1/app/auth/*` | `AUTH_SERVICE_URL` | **public** (login, refresh, logout) | `AUTH_RATE_LIMIT_PER_MINUTE` (default 30/min) |
+| `/api/v1/admin/users/*`, `/api/v1/admin/roles/*`, `/api/v1/admin/permissions/*`, `/api/v1/admin/me/*`, `/api/v1/app/me/*` | `AUTH_SERVICE_URL` | JWT (+ permission checks in the service) | global |
+| `/api/v1/admin/companies/*` (companies and everything nested: branches, departments, positions, work-locations, holidays, policies), `/api/v1/app/{company,branches,departments,positions,work-locations,holidays,policies}/*` | `ORGANIZATION_SERVICE_URL` | JWT (+ permission checks in the service) | global |
+| `/api/v1/app/notifications/*`, `/api/v1/admin/notifications/*`, `/api/v1/{app,admin}/me/notification-preferences`, `/api/v1/admin/companies/{companyId}/{notification-templates,notifications}/*` (regex route) | `NOTIFICATION_SERVICE_URL` | JWT (+ permission checks in the service) | global |
+| `/api/v1/admin/audit-logs/*`, `/api/v1/admin/login-history/*` | `AUDIT_LOG_SERVICE_URL` | JWT (+ permission checks in the service) | global |
+| `/api/v1/admin/companies/{companyId}/{shifts,work-schedules,rosters,shift-assignments,attendance,attendance-days,time-logs,corrections,disputes,leave-types,leave-balances,leaves,workflow-definitions,workflow-instances,approvals,delegations,monthly-summaries}/*` (regex routes, win over the organization prefix), `/api/v1/app/{schedule,attendance,leave-types,leave-balances,leaves,approvals,requests,delegations}/*` | `ATTENDANCE_SERVICE_URL` | JWT (+ permission checks in the service) | global |
 
-**Example:** `GET /api/v1/organization/branches?page=2` is forwarded to `GET http://organization-service:8000/branches?page=2`.
+**Example:** `GET /api/v1/admin/companies/<id>/branches?status=ACTIVE` is forwarded unchanged to `GET http://organization-service:3000/api/v1/admin/companies/<id>/branches?status=ACTIVE`.
 
-> To keep the full path instead (so the upstream receives `/api/v1/organization/branches`), set `strip_path: false` on that route in `kong.yml`.
+### API docs (Swagger) through Kong
+
+Development only. Each service's Swagger UI (`SWAGGER_ENABLED=true`) is published without a token:
+
+| Service | Swagger UI | OpenAPI JSON (Postman import) |
+|---|---|---|
+| auth-service | `http://<host>:8000/docs/auth/docs` | `http://<host>:8000/docs/auth/docs-json` |
+| organization-service | `http://<host>:8000/docs/organization/docs` | `http://<host>:8000/docs/organization/docs-json` |
+| attendance-service | `http://<host>:8000/docs/attendance/docs` | `http://<host>:8000/docs/attendance/docs-json` |
+| notification-service | `http://<host>:8000/docs/notification/docs` | `http://<host>:8000/docs/notification/docs-json` |
+
+`<host>` is `localhost`, or your Mac's Wi-Fi IP (`ipconfig getifaddr en0`) for other devices on the network.
+
+- **Filter by route group:** use the **"Select a definition"** dropdown in the top bar: *All*, *Admin (/admin)*, *App (/app)*, *Internal (/internal)*. Each group's spec is also served on its own at `…/docs/admin.json`, `…/docs/app.json` and `…/docs/internal.json` (e.g. to import only the mobile API into Postman).
+- **"Try it out" goes through Kong**, because the spec has no `servers` and Swagger UI uses the page's origin. Click **Authorize** and paste an access token from `POST /api/v1/admin/auth/login`.
+- `/api/v1/internal/...` endpoints are listed but answer 404 through Kong, by design.
+- The docs routes (services `*-docs`, `*-docs-json` in `kong.yml`) only forward to `<service>/api/docs*`, so they can't reach any API path. **Remove them in production.**
+
+> After changing `.env`, run `docker compose up -d --force-recreate kong`. `make restart` re-renders `kong.yml` but keeps the container's old environment.
+
+### Route groups: `/admin` and `/app`
+
+Every service exposes its endpoints in two groups under `/api/v1`:
+
+| Prefix | For | Example |
+|---|---|---|
+| `/api/v1/admin/...` | Admin web portal (back office) | `/api/v1/admin/users`, `/api/v1/admin/companies` |
+| `/api/v1/app/...` | Mobile app | `/api/v1/app/auth/login`, `/api/v1/app/me/sessions` |
+
+Several services share these prefixes, so each Kong route lists its service's **exact** paths (e.g. `/api/v1/admin/users`), never the bare `/api/v1/admin`.
+
+A third group, **`/api/v1/internal/...`**, is service-to-service only (e.g. employee-service → `POST /api/v1/internal/users` on hr-auth-service). **Never add a Kong route for it.** Services call each other directly on `erp-network` with Keycloak client-credentials tokens, and through the gateway these paths return `404`.
 
 Default upstream timeouts: connect 5 s, read 60 s, write 60 s, with 2 retries.
 
@@ -202,10 +249,10 @@ Default upstream timeouts: connect 5 s, read 60 s, write 60 s, with 2 retries.
 
 ### Flow
 ```
-1. Client ── POST /api/v1/auth/login ──► Kong ──► auth-service ──► Keycloak   (public route)
+1. Client ── POST /api/v1/admin/auth/login (portal) | /api/v1/app/auth/login (mobile) ──► Kong ──► auth-service ──► Keycloak
 2. Keycloak issues an access token signed RS256 with the realm key,
    "iss" = <keycloak-url>/realms/<realm>
-3. Client ── GET /api/v1/organization/branches (Authorization: Bearer <token>) ──► Kong
+3. Client ── GET /api/v1/app/branches (Authorization: Bearer <token>) ──► Kong
 4. Kong: finds the credential whose key == token.iss (KEYCLOAK_ISSUER),
    verifies the RS256 signature with the realm public key and checks "exp"
 5. Valid   ─► forwarded to organization-service with X-Consumer-* headers
@@ -223,6 +270,7 @@ Kong never calls Keycloak per request. It only needs the realm **public key**, s
 | `KEYCLOAK_ISSUER` | `http://localhost:8080/realms/erp` | Must equal the token `iss` **exactly** (scheme, host, port, realm) |
 | `KEYCLOAK_REALM_PUBLIC_KEY` | `MIIBIjANBgkqh...` | Realm RS256 public key, one-line base64 |
 | `KEYCLOAK_CLIENT_ID` / `KEYCLOAK_CLIENT_SECRET` | `erp-web` | Only used by `get-token.sh` |
+| `GATEWAY_SHARED_KEY` | `openssl rand -base64 32` | Sent as `x-gateway-key` by `gateway-identity`; **must equal** `GATEWAY_SHARED_KEY` in auth-service and every service |
 
 Get the public key automatically:
 ```bash
@@ -236,16 +284,17 @@ or copy it by hand: Keycloak admin console → *Realm settings* → *Keys* → `
 > **Key rotation:** if you rotate or replace the realm RS256 key in Keycloak, run `make keycloak-key && make restart`. Otherwise new tokens fail with `Invalid signature`. (Kong OSS `jwt` doesn't read JWKS; automatic JWKS rotation needs the Enterprise `openid-connect` plugin.)
 
 ### What protected services receive
-Kong forwards the original `Authorization` header and adds:
+The custom **`gateway-identity`** plugin (global, runs after `jwt`) first **removes** any `x-gateway-key`, `x-user-sub`, `x-session-id`, `x-client-id` the client sent, then adds:
 
-| Header | Value |
-|--------|-------|
-| `X-Consumer-Username` | `keycloak` |
-| `X-Consumer-Custom-ID` | `keycloak-<realm>` |
-| `X-Consumer-ID` | Kong consumer UUID |
-| `X-Request-ID` | Correlation ID (log it in every service) |
+| Header | Value | When |
+|--------|-------|------|
+| `x-gateway-key` | `GATEWAY_SHARED_KEY` | every proxied request — services (`@erp/auth-client` v2) refuse requests without it (401 `GATEWAY_REQUIRED`) |
+| `x-user-sub` | token `sub` (Keycloak user id) | routes with `jwt`, after the token is verified |
+| `x-session-id` | token `sid` | same |
+| `x-client-id` | token `azp` | same |
+| `X-Request-ID` | correlation id (`correlation-id` plugin) | every request |
 
-Kong has already verified the signature, so a downstream service can **decode** the token payload (without verifying it again) to read `sub`, `preferred_username`, `realm_access.roles`, `resource_access.<client>.roles`, and so on. This is only safe if the service is **not reachable except through Kong** (see [§12](#12-production-checklist)). Authorization decisions such as "can this user approve a purchase order?" still belong in each service.
+Services never verify or decode the token: they take the identity from these headers and the user's permissions from the principal directory in Redis (written by auth-service). This is only safe if the services are **not reachable except through Kong** (see [§12](#12-production-checklist)) — the shared key is the second line of defence.
 
 ### Test token
 ```bash
@@ -270,6 +319,30 @@ Kong only accepts tokens from the `Authorization: Bearer <token>` header. Query-
 | `rate-limiting` | `RATE_LIMIT_PER_MINUTE` per client IP, `local` policy | Basic abuse protection |
 | `request-size-limiting` | 20 MB | Reject oversized uploads early |
 | `prometheus` | Status codes, latency, bandwidth, upstream health | Monitoring at `:8100/metrics` |
+| `gateway-identity` (custom) | `shared_key` = `GATEWAY_SHARED_KEY` | Strips client-sent identity headers; adds `x-gateway-key` + the verified caller (`x-user-sub` / `x-session-id` / `x-client-id`) — see §6 |
+| `error-envelope` (custom) | none | Gives Kong's own errors the services' error format (see below) |
+
+### Error format: `error-envelope` (custom plugin)
+
+Kong answers some requests itself: `jwt` returns 401, rate limiting 429, an unknown path 404, an unreachable upstream 502/503/504. By default those bodies are only `{"message":"Unauthorized"}`. The custom plugin in `kong/plugins/kong/plugins/error-envelope/` rewrites them into **the same envelope the ERP services return**, so clients handle a single format:
+
+```json
+{ "success": false, "statusCode": 401, "message": "Access token is missing",
+  "error": { "code": "TOKEN_INVALID" }, "path": "/api/v1/admin/users", "timestamp": "2026-11-18T03:34:01.417Z" }
+```
+
+| Kong error | `statusCode` | `error.code` | `message` |
+|---|---|---|---|
+| No token | 401 | `TOKEN_INVALID` | Access token is missing |
+| Bad signature / malformed token / unknown issuer | 401 | `TOKEN_INVALID` | Access token is invalid |
+| Expired token | 401 | `TOKEN_EXPIRED` | Access token has expired |
+| Unknown path | 404 | `NOT_FOUND` | Route not found |
+| Body larger than 20 MB | 413 | `PAYLOAD_TOO_LARGE` | (Kong's message) |
+| Rate limit | 429 | `RATE_LIMITED` | API rate limit exceeded (`Retry-After` and `X-RateLimit-*` headers kept) |
+| Upstream unreachable / no healthy target | 502 / 503 | `SERVICE_UNAVAILABLE` | Service is unavailable |
+| Upstream timeout | 504 | `GATEWAY_TIMEOUT` | Service did not respond in time |
+
+These match the services' own codes: the 401 codes and messages are the same as the services' `AuthenticationGuard`. **Responses that come from a service are never modified** (`kong.response.get_source() == "service"`), and neither are successful responses. Kong loads the custom plugins through `plugins = bundled,error-envelope,gateway-identity` and `lua_package_path` in `kong.conf`, with `./kong/plugins` mounted at `/opt/kong-plugins`.
 
 ### Per service
 
@@ -290,20 +363,11 @@ Rate-limit responses carry `X-RateLimit-Limit-Minute` and `X-RateLimit-Remaining
 Kong must be able to reach each upstream URL. There are two common setups.
 
 ### Option A: service runs in Docker (recommended)
-The gateway creates a shared network called **`erp-network`**. In the microservice's own `docker-compose.yml`:
+The gateway creates a shared network called **`erp-network`**. The services have no compose file of their own; run the service's image on that network (the container name becomes the hostname):
 
-```yaml
-services:
-  inventory-service:            # this name becomes the hostname
-    build: .
-    expose:
-      - "8000"                  # no need to publish ports; only Kong talks to it
-    networks:
-      - erp-network
-
-networks:
-  erp-network:
-    external: true
+```bash
+docker build --ssh default -t erp-inventory-service .
+docker run -d --name inventory-service --network erp-network --env-file .env erp-inventory-service
 ```
 
 Then in the gateway `.env`:
@@ -410,7 +474,7 @@ services:
 | `KEYCLOAK_CLIENT_ID` / `KEYCLOAK_CLIENT_SECRET` | `erp-web` / (empty) | Used by `get-token.sh` only |
 | `CORS_ORIGINS` | `http://localhost:3000,http://localhost:5173` | Comma-separated allowed origins |
 | `RATE_LIMIT_PER_MINUTE` | `300` | Global limit per client IP |
-| `AUTH_RATE_LIMIT_PER_MINUTE` | `30` | Limit for `/api/v1/auth/*` |
+| `AUTH_RATE_LIMIT_PER_MINUTE` | `30` | Limit for `/api/v1/admin/auth/*` and `/api/v1/app/auth/*` |
 | `*_SERVICE_URL` | `http://<name>-service:8000` | Upstream base URLs |
 
 You can override any `kong.conf` property with an env var named `KONG_<PROPERTY>`, for example `KONG_NGINX_WORKER_PROCESSES=4`.
